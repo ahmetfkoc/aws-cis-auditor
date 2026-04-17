@@ -1,0 +1,103 @@
+name: AWS CIS Benchmark Weekly Audit
+
+on:
+  schedule:
+    # Every Monday at 08:00 UTC
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+    inputs:
+      region:
+        description: "AWS region to audit"
+        required: false
+        default: "us-east-1"
+      checks:
+        description: "Comma-separated checks (or 'all')"
+        required: false
+        default: "all"
+
+permissions:
+  contents: write
+  id-token: write   # Required for OIDC-based auth (recommended)
+
+jobs:
+  audit:
+    name: Run CIS Benchmark Audit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_AUDIT_ROLE_ARN }}
+          aws-region: ${{ github.event.inputs.region || 'us-east-1' }}
+        # Alternatively, use static credentials:
+        # aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        # aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+      - name: Run CIS Benchmark Audit
+        id: audit
+        run: |
+          mkdir -p reports
+          python -m aws_auditor.cli \
+            --region "${{ github.event.inputs.region || 'us-east-1' }}" \
+            --checks "${{ github.event.inputs.checks || 'all' }}" \
+            --output-dir reports \
+            --format all \
+            --fail-on-critical || echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Upload audit reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: cis-audit-reports-${{ github.run_number }}
+          path: reports/
+          retention-days: 90
+
+      - name: Comment on workflow summary
+        if: always()
+        run: |
+          echo "## AWS CIS Benchmark Audit Report" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Region:** ${{ github.event.inputs.region || 'us-east-1' }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Triggered by:** ${{ github.event_name }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Reports:** Available in workflow artifacts" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Download the HTML report from the Artifacts section of this run for detailed findings." >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run pytest
+        env:
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: testing
+          AWS_SECRET_ACCESS_KEY: testing
+          AWS_SECURITY_TOKEN: testing
+          AWS_SESSION_TOKEN: testing
+        run: |
+          pytest tests/ -v --tb=short
