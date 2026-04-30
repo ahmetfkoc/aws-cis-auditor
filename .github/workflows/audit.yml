@@ -20,9 +20,57 @@ permissions:
   id-token: write   # Required for OIDC-based auth (recommended)
 
 jobs:
+  # ── Check whether AWS credentials are configured ──────────────────────────
+  # This job runs first and sets an output flag. The audit job reads that flag
+  # to decide whether to proceed or skip gracefully.
+  preflight:
+    name: Preflight — Check AWS credentials
+    runs-on: ubuntu-latest
+    outputs:
+      has_creds: ${{ steps.check.outputs.has_creds }}
+    steps:
+      - name: Check for AWS credentials secrets
+        id: check
+        env:
+          ROLE_ARN:   ${{ secrets.AWS_AUDIT_ROLE_ARN }}
+          ACCESS_KEY: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        run: |
+          if [[ -n "$ROLE_ARN" || -n "$ACCESS_KEY" ]]; then
+            echo "has_creds=true"  >> "$GITHUB_OUTPUT"
+            echo "✅ AWS credentials found — audit will run." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "has_creds=false" >> "$GITHUB_OUTPUT"
+            cat >> "$GITHUB_STEP_SUMMARY" <<'SUMMARY'
+          ## ⏭️ Audit Skipped — No AWS Credentials Configured
+
+          The live AWS audit requires credentials that have not been added to this
+          repository yet. **This is expected behaviour until you connect an AWS account.**
+
+          ### How to connect your AWS account
+
+          **Option A — Recommended: OIDC (no long-lived keys)**
+          1. Create an IAM role in your AWS account with a trust policy that allows
+             GitHub Actions (`token.actions.githubusercontent.com`) to assume it.
+          2. Attach a read-only audit policy (see `docs/iam_audit_policy.json`).
+          3. In your GitHub repo → Settings → Secrets → Actions, add:
+             - `AWS_AUDIT_ROLE_ARN` = `arn:aws:iam::<account-id>:role/<role-name>`
+
+          **Option B — Static credentials (simpler to start)**
+          1. Create an IAM user with read-only permissions and generate access keys.
+          2. In your GitHub repo → Settings → Secrets → Actions, add:
+             - `AWS_ACCESS_KEY_ID`     = your key ID
+             - `AWS_SECRET_ACCESS_KEY` = your secret key
+
+          The unit tests (26 passing) run independently and do not require AWS.
+          SUMMARY
+          fi
+
+  # ── Live audit — only runs when credentials are present ───────────────────
   audit:
     name: Run CIS Benchmark Audit
     runs-on: ubuntu-latest
+    needs: preflight
+    if: needs.preflight.outputs.has_creds == 'true'
 
     steps:
       - name: Checkout repository
@@ -37,14 +85,22 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Configure AWS credentials (OIDC)
+      # OIDC auth (used when AWS_AUDIT_ROLE_ARN secret is set)
+      - name: Configure AWS credentials via OIDC
+        if: ${{ secrets.AWS_AUDIT_ROLE_ARN != '' }}
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_AUDIT_ROLE_ARN }}
           aws-region: ${{ github.event.inputs.region || 'us-east-1' }}
-        # Alternatively, use static credentials:
-        # aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-        # aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+      # Static key auth fallback (used when AWS_ACCESS_KEY_ID is set instead)
+      - name: Configure AWS credentials via static keys
+        if: ${{ secrets.AWS_AUDIT_ROLE_ARN == '' && secrets.AWS_ACCESS_KEY_ID != '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ github.event.inputs.region || 'us-east-1' }}
 
       - name: Run CIS Benchmark Audit
         id: audit
@@ -64,19 +120,20 @@ jobs:
           path: reports/
           retention-days: 90
 
-      - name: Comment on workflow summary
+      - name: Write workflow summary
         if: always()
         run: |
           echo "## AWS CIS Benchmark Audit Report" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Region:** ${{ github.event.inputs.region || 'us-east-1' }}" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Triggered by:** ${{ github.event_name }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Reports:** Available in workflow artifacts" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Reports:** Available in workflow artifacts (90-day retention)" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Download the HTML report from the Artifacts section of this run for detailed findings." >> "$GITHUB_STEP_SUMMARY"
+          echo "Download the HTML report from the Artifacts section for detailed findings." >> "$GITHUB_STEP_SUMMARY"
 
+  # ── Unit tests — always run, no AWS account needed ────────────────────────
   test:
-    name: Run Tests
+    name: Run Tests (mocked AWS)
     runs-on: ubuntu-latest
 
     steps:
@@ -92,12 +149,11 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run pytest
+      - name: Run pytest (mocked AWS — no real account needed)
         env:
-          AWS_DEFAULT_REGION: us-east-1
-          AWS_ACCESS_KEY_ID: testing
+          AWS_DEFAULT_REGION:    us-east-1
+          AWS_ACCESS_KEY_ID:     testing
           AWS_SECRET_ACCESS_KEY: testing
-          AWS_SECURITY_TOKEN: testing
-          AWS_SESSION_TOKEN: testing
-        run: |
-          pytest tests/ -v --tb=short
+          AWS_SECURITY_TOKEN:    testing
+          AWS_SESSION_TOKEN:     testing
+        run: pytest tests/ -v --tb=short

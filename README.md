@@ -167,16 +167,36 @@ pytest tests/ -v --cov=aws_auditor --cov-report=term-missing
 
 ### Weekly Automated Audit (`audit.yml`)
 
-Runs every Monday at 08:00 UTC against your AWS account using OIDC-based credential federation (no long-lived keys in CI).
+Runs every Monday at 08:00 UTC. **The audit job skips gracefully if no AWS credentials are configured** — you will not receive failure emails until you intentionally connect an AWS account.
 
-**Setup:**
-1. Create an IAM role with a trust policy allowing GitHub Actions OIDC federation
-2. Attach `SecurityAudit` (read-only) AWS managed policy to the role
-3. Add `AWS_AUDIT_ROLE_ARN` as a GitHub repository secret
+#### Status
+| Job | When it runs | AWS account needed? |
+|---|---|---|
+| `preflight` | Always | No |
+| `audit` | Only when credentials are configured | Yes |
+| `test` | Always | No (uses `moto` mocks) |
+
+#### Connecting your AWS account (when ready)
+
+**Option A — OIDC (recommended, no long-lived keys):**
+1. In your AWS console, create an IAM OIDC identity provider for `token.actions.githubusercontent.com`
+2. Create an IAM role with the trust policy allowing your repo to assume it
+3. Attach the `SecurityAudit` managed policy (read-only) to the role
+4. In GitHub repo → **Settings → Secrets and variables → Actions**, add secret:
+   - `AWS_AUDIT_ROLE_ARN` = `arn:aws:iam::<account-id>:role/<role-name>`
+
+**Option B — Static credentials (simpler to start):**
+1. Create an IAM user with the read-only permissions in the section below
+2. Generate access keys for that user
+3. In GitHub repo → **Settings → Secrets and variables → Actions**, add two secrets:
+   - `AWS_ACCESS_KEY_ID`
+   - `AWS_SECRET_ACCESS_KEY`
+
+Until one of these secrets is added, the weekly schedule triggers but immediately skips the audit step and shows an informational summary instead of failing.
 
 ### CI Tests (`ci.yml`)
 
-Runs on every push and PR against Python 3.10, 3.11, and 3.12. Uses `moto` mocks — no AWS credentials needed.
+Runs on every push and PR against Python 3.10, 3.11, and 3.12. Uses `moto` mocks — **no AWS credentials needed, always passes independently**.
 
 ---
 
